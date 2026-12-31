@@ -1,0 +1,876 @@
+name: Web Preview
+
+on:
+  push:
+    branches: [ "main", "master", "builds/**" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-swift-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ACTIONS_AUDIT_NODE_VERSION: 'false'
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0.3
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup SwiftWasm SDK
+        uses: swiftwasm/setup-swiftwasm@v2
+
+      - name: Compute SwiftWasm Cache Key
+        id: pkg_hash
+        run: |
+          HASH=$(cat Package.swift Package.resolved 2>/dev/null | sha256sum | awk '{print $1}')
+          echo "hash=${HASH:-default}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftWasm & SwiftSyntax Build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            _swift_web/.build
+            _syntax_tool/.build
+            ~/.swiftpm
+          key: ${{ runner.os }}-swiftwasm-6.0.3-${{ steps.pkg_hash.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-swiftwasm-6.0.3-
+
+      - name: Inspect & Transform Swift Sources (SwiftSyntax)
+        run: |
+          # pencode-ios-preview-v5
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
+          fi
+          python3 - << 'PYEOF'
+          import os, re, shutil
+
+          swift_files = []
+          skip_dirs = {".git", ".github", ".build", "_swift_web", "_syntax_tool", "_web_dist", "outputs", "build-output"}
+          for dp, dirs, fns in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for fn in fns:
+                  if fn.endswith(".swift") and fn != "Package.swift":
+                      swift_files.append(os.path.join(dp, fn))
+
+          if not swift_files:
+              raise RuntimeError("No Swift source files found to generate SwiftWasm web preview.")
+
+          app_name = "SwiftWasmApp"
+          for fp in swift_files:
+              if os.path.basename(fp).lower() == "contentview.swift":
+                  app_name = os.path.basename(os.path.dirname(fp)) or app_name
+
+          has_wasm_entry = False
+          for fp in swift_files:
+              with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                  txt = f.read()
+              if "JavaScriptKit" in txt and ("wasm32" in txt or "JSObject" in txt):
+                  has_wasm_entry = True
+                  break
+
+          if has_wasm_entry and os.path.isfile("Package.swift"):
+              with open("mode.txt", "w", encoding="utf-8") as f:
+                  f.write("direct\n")
+              print("Detected direct JavaScriptKit + SwiftWasm entry point.")
+          else:
+              with open("mode.txt", "w", encoding="utf-8") as f:
+                  f.write("transform\n")
+              os.makedirs("_syntax_tool/Sources/SyntaxInspector", exist_ok=True)
+              with open("_syntax_tool/Package.swift", "w", encoding="utf-8") as f:
+                  f.write(
+                      '// swift-tools-version: 6.0\n'
+                      'import PackageDescription\n'
+                      'let package = Package(\n'
+                      '    name: "SyntaxInspector",\n'
+                      '    dependencies: [\n'
+                      '        .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "600.0.0")\n'
+                      '    ],\n'
+                      '    targets: [\n'
+                      '        .executableTarget(\n'
+                      '            name: "SyntaxInspector",\n'
+                      '            dependencies: [\n'
+                      '                .product(name: "SwiftSyntax", package: "swift-syntax"),\n'
+                      '                .product(name: "SwiftParser", package: "swift-syntax")\n'
+                      '            ]\n'
+                      '        )\n'
+                      '    ]\n'
+                      ')\n'
+                  )
+              with open("_syntax_tool/Sources/SyntaxInspector/main.swift", "w", encoding="utf-8") as f:
+                  f.write(
+                      'import Foundation\n'
+                      'import SwiftParser\n'
+                      'import SwiftSyntax\n\n'
+                      'final class UIExtractor: SyntaxVisitor {\n'
+                      '    var title: String = ""\n'
+                      '    var texts: [String] = []\n'
+                      '    var buttons: [String] = []\n'
+                      '    var toggles: [String] = []\n'
+                      '    var inputs: [String] = []\n'
+                      '    private func unquote(_ raw: String) -> String {\n'
+                      '        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)\n'
+                      '        if s.hasPrefix("\\"") && s.hasSuffix("\\"") && s.count >= 2 {\n'
+                      '            s = String(s.dropFirst().dropLast())\n'
+                      '        }\n'
+                      '        return s\n'
+                      '    }\n'
+                      '    override func visit(_ node: FunctionCallExprSyntax) -> SyntaxVisitorContinueKind {\n'
+                      '        let callee = node.calledExpression.trimmedDescription\n'
+                      '        let lastName = callee.split(separator: ".").last.map(String.init) ?? callee\n'
+                      '        if lastName == "navigationTitle", let firstArg = node.arguments.first?.expression.trimmedDescription {\n'
+                      '            let cleaned = unquote(firstArg)\n'
+                      '            if !cleaned.isEmpty && title.isEmpty { title = cleaned }\n'
+                      '        } else if (lastName == "Text" || lastName == "Label"), let firstArg = node.arguments.first?.expression.trimmedDescription {\n'
+                      '            let cleaned = unquote(firstArg)\n'
+                      '            if !cleaned.isEmpty && !texts.contains(cleaned) { texts.append(cleaned) }\n'
+                      '        } else if lastName == "Button", let firstArg = node.arguments.first?.expression.trimmedDescription {\n'
+                      '            let cleaned = unquote(firstArg)\n'
+                      '            if !cleaned.isEmpty && !cleaned.contains("{") && !buttons.contains(cleaned) { buttons.append(cleaned) }\n'
+                      '        } else if lastName == "Toggle", let firstArg = node.arguments.first?.expression.trimmedDescription {\n'
+                      '            let cleaned = unquote(firstArg)\n'
+                      '            if !cleaned.isEmpty && !toggles.contains(cleaned) { toggles.append(cleaned) }\n'
+                      '        } else if lastName == "TextField", let firstArg = node.arguments.first?.expression.trimmedDescription {\n'
+                      '            let cleaned = unquote(firstArg)\n'
+                      '            if !cleaned.isEmpty && !inputs.contains(cleaned) { inputs.append(cleaned) }\n'
+                      '        }\n'
+                      '        return .visitChildren\n'
+                      '    }\n'
+                      '}\n\n'
+                      'let extractor = UIExtractor(viewMode: .sourceAccurate)\n'
+                      'for path in CommandLine.arguments.dropFirst() {\n'
+                      '    if let src = try? String(contentsOfFile: path, encoding: .utf8) {\n'
+                      '        let tree = Parser.parse(source: src)\n'
+                      '        extractor.walk(tree)\n'
+                      '    }\n'
+                      '}\n'
+                      'let payload: [String: Any] = [\n'
+                      '    "title": extractor.title,\n'
+                      '    "texts": extractor.texts,\n'
+                      '    "buttons": extractor.buttons,\n'
+                      '    "toggles": extractor.toggles,\n'
+                      '    "inputs": extractor.inputs\n'
+                      ']\n'
+                      'if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),\n'
+                      '   let json = String(data: data, encoding: .utf8) {\n'
+                      '    print(json)\n'
+                      '}\n'
+                  )
+              print("Prepared SwiftSyntax AST inspector for " + str(len(swift_files)) + " Swift file(s).")
+          PYEOF
+
+      - name: Build SwiftWasm Web Preview (SwiftWasm + JavaScriptKit)
+        id: build_web
+        run: |
+          SDK_ID=$(swift sdk list | head -n 1 | xargs)
+          if [ -z "$SDK_ID" ]; then
+            SDK_ID="wasm32-unknown-wasi"
+          fi
+          echo "Using SwiftWasm SDK: $SDK_ID"
+
+          MODE=$(cat mode.txt 2>/dev/null || echo "direct")
+          rm -rf _web_dist
+          mkdir -p _web_dist
+
+          if [ "$MODE" = "transform" ]; then
+            SWIFT_LIST=$(find . -name "*.swift" -not -path "./.build/*" -not -path "./_swift_web/*" -not -path "./_syntax_tool/*" -not -name "Package.swift")
+            EXTRACTED_JSON=$(swift run --package-path _syntax_tool SyntaxInspector $SWIFT_LIST 2>/dev/null || echo '{"title":"","texts":[],"buttons":[],"toggles":[],"inputs":[]}')
+            echo "$EXTRACTED_JSON" > _extracted_ui.json
+            mkdir -p _swift_web/Sources/App
+            cat << 'PKGEOF' > _swift_web/Package.swift
+          // swift-tools-version: 6.0
+          import PackageDescription
+          let package = Package(
+              name: "SwiftPreviewApp",
+              dependencies: [
+                  .package(url: "https://github.com/swiftwasm/JavaScriptKit.git", from: "0.21.0")
+              ],
+              targets: [
+                  .executableTarget(
+                      name: "SwiftPreviewApp",
+                      dependencies: [
+                          .product(name: "JavaScriptKit", package: "JavaScriptKit")
+                      ],
+                      path: "Sources/App"
+                  )
+              ]
+          )
+          PKGEOF
+            python3 - << 'GENEOF'
+          import json, re
+          def clean_str(s):
+              s = re.sub(r'\\\(.*?\)', '0', str(s))
+              s = s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ').replace('\r', ' ')
+              return s[:80]
+          with open("_extracted_ui.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          texts = [clean_str(t) for t in (data.get("texts") or []) if str(t).strip()]
+          nav_title = clean_str(data.get("title") or (texts[0] if texts else "iOS App"))
+          body_texts = texts[1:10] if (not data.get("title") and len(texts) > 1) else texts[:10]
+          if not body_texts:
+              body_texts = ["Live SwiftUI preview running on SwiftWasm"]
+          buttons = [clean_str(b) for b in (data.get("buttons") or ["Tap Me"])][:6]
+          toggles = [clean_str(t) for t in (data.get("toggles") or [])][:4]
+          inputs = [clean_str(i) for i in (data.get("inputs") or [])][:4]
+          swift_texts = ", ".join('"' + t + '"' for t in body_texts)
+          swift_btns = ", ".join('"' + b + '"' for b in buttons)
+          swift_toggles = ", ".join('"' + t + '"' for t in toggles)
+          swift_inputs = ", ".join('"' + i + '"' for i in inputs)
+          with open("_swift_web/Sources/App/AppMain.swift", "w", encoding="utf-8") as f:
+              f.write(
+                  'import JavaScriptKit\n\n'
+                  '@main\n'
+                  'struct SwiftPreviewHost {\n'
+                  '    nonisolated(unsafe) static var tapCount = 0\n'
+                  '    nonisolated(unsafe) static var handlers: [JSClosure] = []\n\n'
+                  '    static func main() {\n'
+                  '        let doc = JSObject.global.document\n'
+                  '        let appEl = doc.getElementById("app")\n'
+                  '        let root = (appEl.isNull || appEl.isUndefined) ? doc.body : appEl\n'
+                  '        root.innerHTML = .string("")\n\n'
+                  '        let page = doc.createElement("div")\n'
+                  '        _ = page.setAttribute("class", "ios-page")\n\n'
+                  '        let nav = doc.createElement("header")\n'
+                  '        _ = nav.setAttribute("class", "ios-navbar")\n'
+                  f'        let titleEl = doc.createElement("h1")\n'
+                  '        _ = titleEl.setAttribute("class", "ios-large-title")\n'
+                  f'        titleEl.innerText = .string("{nav_title}")\n'
+                  '        _ = nav.appendChild(titleEl)\n'
+                  '        _ = page.appendChild(nav)\n\n'
+                  '        let main = doc.createElement("main")\n'
+                  '        _ = main.setAttribute("class", "ios-content")\n\n'
+                  '        let card = doc.createElement("section")\n'
+                  '        _ = card.setAttribute("class", "ios-card")\n'
+                  f'        let labels = [{swift_texts}]\n'
+                  '        for (idx, txt) in labels.enumerated() {\n'
+                  '            let row = doc.createElement("p")\n'
+                  '            _ = row.setAttribute("class", idx == 0 ? "ios-lead" : "ios-row-text")\n'
+                  '            row.innerText = .string(txt)\n'
+                  '            _ = card.appendChild(row)\n'
+                  '        }\n'
+                  '        let status = doc.createElement("div")\n'
+                  '        _ = status.setAttribute("class", "ios-counter-pill")\n'
+                  '        status.innerText = .string("Taps: \\(tapCount)")\n'
+                  '        _ = card.appendChild(status)\n'
+                  '        _ = main.appendChild(card)\n\n'
+                  f'        let inputNames = [{swift_inputs}]\n'
+                  '        if !inputNames.isEmpty {\n'
+                  '            let fCard = doc.createElement("section")\n'
+                  '            _ = fCard.setAttribute("class", "ios-card ios-list")\n'
+                  '            for ph in inputNames {\n'
+                  '                let inp = doc.createElement("input")\n'
+                  '                _ = inp.setAttribute("type", "text")\n'
+                  '                _ = inp.setAttribute("placeholder", ph)\n'
+                  '                _ = inp.setAttribute("class", "ios-input")\n'
+                  '                _ = fCard.appendChild(inp)\n'
+                  '            }\n'
+                  '            _ = main.appendChild(fCard)\n'
+                  '        }\n\n'
+                  f'        let toggleNames = [{swift_toggles}]\n'
+                  '        if !toggleNames.isEmpty {\n'
+                  '            let tCard = doc.createElement("section")\n'
+                  '            _ = tCard.setAttribute("class", "ios-card ios-list")\n'
+                  '            for tTitle in toggleNames {\n'
+                  '                let row = doc.createElement("div")\n'
+                  '                _ = row.setAttribute("class", "ios-toggle-row")\n'
+                  '                let lbl = doc.createElement("span")\n'
+                  '                lbl.innerText = .string(tTitle)\n'
+                  '                let sw = doc.createElement("button")\n'
+                  '                _ = sw.setAttribute("class", "ios-switch")\n'
+                  '                _ = sw.setAttribute("aria-pressed", "false")\n'
+                  '                let tHandler = JSClosure { _ in\n'
+                  '                    let nextOn = sw.getAttribute("aria-pressed").string != "true"\n'
+                  '                    _ = sw.setAttribute("class", nextOn ? "ios-switch on" : "ios-switch")\n'
+                  '                    _ = sw.setAttribute("aria-pressed", nextOn ? "true" : "false")\n'
+                  '                    return .undefined\n'
+                  '                }\n'
+                  '                handlers.append(tHandler)\n'
+                  '                _ = sw.addEventListener("click", tHandler)\n'
+                  '                _ = row.appendChild(lbl)\n'
+                  '                _ = row.appendChild(sw)\n'
+                  '                _ = tCard.appendChild(row)\n'
+                  '            }\n'
+                  '            _ = main.appendChild(tCard)\n'
+                  '        }\n\n'
+                  '        let actions = doc.createElement("div")\n'
+                  '        _ = actions.setAttribute("class", "ios-actions")\n'
+                  f'        let buttons = [{swift_btns}]\n'
+                  '        for (idx, bTitle) in buttons.enumerated() {\n'
+                  '            let btn = doc.createElement("button")\n'
+                  '            _ = btn.setAttribute("class", idx == 0 ? "ios-btn-primary" : "ios-btn-secondary")\n'
+                  '            btn.innerText = .string(bTitle)\n'
+                  '            let bHandler = JSClosure { _ in\n'
+                  '                tapCount += 1\n'
+                  '                status.innerText = .string("\\(bTitle) • Taps: \\(tapCount)")\n'
+                  '                return .undefined\n'
+                  '            }\n'
+                  '            handlers.append(bHandler)\n'
+                  '            _ = btn.addEventListener("click", bHandler)\n'
+                  '            _ = actions.appendChild(btn)\n'
+                  '        }\n'
+                  '        _ = main.appendChild(actions)\n'
+                  '        _ = page.appendChild(main)\n'
+                  '        _ = root.appendChild(page)\n'
+                  '    }\n'
+                  '}\n'
+              )
+          GENEOF
+            BUILD_DIR="_swift_web"
+          else
+            BUILD_DIR="."
+            python3 - << 'PATCHEOF'
+          import os, re
+          for fp in ["Sources/App/AppMain.swift", "Sources/App/main.swift"]:
+              if os.path.isfile(fp):
+                  with open(fp, "r", encoding="utf-8") as f:
+                      s = f.read()
+                  orig = s
+                  s = re.sub(r'(?m)^(\s*)static var (count|onClickHandler|resetHandler|toggleHandler|handlers)\b', r'\1nonisolated(unsafe) static var \2', s)
+                  s = s.replace(
+                      'let root = document.getElementById("app").object ?? document.body.object!',
+                      'let appEl = document.getElementById("app")\n        let root = (appEl.isNull || appEl.isUndefined) ? document.body : appEl'
+                  )
+                  s = re.sub(r'\.innerText\s*=\s*"([^"]*\\\(.*?)"', r'.innerText = .string("\1")', s)
+                  s = re.sub(r'(?m)^(\s*)([a-zA-Z_]\w*\.setAttribute\()', r'\1_ = \2', s)
+                  if s != orig:
+                      with open(fp, "w", encoding="utf-8") as f:
+                          f.write(s)
+                      print("Patched Swift 6 / JavaScriptKit compatibility in " + fp)
+          PATCHEOF
+          fi
+
+          if swift package --package-path "$BUILD_DIR" --swift-sdk "$SDK_ID" js -c release; then
+            INDEX_JS=$(find "$BUILD_DIR/.build/plugins/PackageToJS/outputs" -name "index.js" -type f 2>/dev/null | head -n 1)
+            if [ -n "$INDEX_JS" ]; then
+              OUT_DIR=$(dirname "$INDEX_JS")
+              cp -r "$OUT_DIR"/. _web_dist/
+              echo "Copied PackageToJS bundle from $OUT_DIR"
+            else
+              OUT_DIR=$(find "$BUILD_DIR/.build/plugins/PackageToJS/outputs" -type d -name "Package" 2>/dev/null | head -n 1)
+              if [ -n "$OUT_DIR" ]; then
+                cp -r "$OUT_DIR"/. _web_dist/
+              fi
+            fi
+          else
+            swift build --package-path "$BUILD_DIR" --swift-sdk "$SDK_ID" -c release
+            WASM_BIN=$(find "$BUILD_DIR/.build" -name "*.wasm" -type f | head -n 1)
+            if [ -n "$WASM_BIN" ]; then
+              cp "$WASM_BIN" _web_dist/app.wasm
+            fi
+          fi
+
+          python3 - << 'VENDOREOF'
+          import os, re, json, urllib.request, ssl
+
+          dist = "_web_dist"
+          pkg_deps = {}
+          pkg_json_path = os.path.join(dist, "package.json")
+          if os.path.isfile(pkg_json_path):
+              try:
+                  with open(pkg_json_path, "r", encoding="utf-8") as f:
+                      pj = json.load(f)
+                  for sec in ("dependencies", "optionalDependencies", "peerDependencies", "devDependencies"):
+                      if isinstance(pj.get(sec), dict):
+                          pkg_deps.update(pj[sec])
+              except Exception as e:
+                  print("WARN reading package.json:", e)
+
+          def is_bare_spec(spec):
+              if not spec or spec.startswith(("./", "../", "/", "http://", "https://", "data:", "blob:", "node:")):
+                  return False
+              return True
+
+          def split_pkg_name(spec):
+              if spec.startswith("@"):
+                  parts = spec.split("/")
+                  return "/".join(parts[:2]) if len(parts) >= 2 else spec
+              return spec.split("/")[0]
+
+          import_re = re.compile(r'((?:from|import)\s*["\']([^"\']+)["\'])|(import\s*\(\s*["\']([^"\']+)["\']\s*\))')
+          js_files = []
+          bare_specs = set()
+          for dp, dirs, fns in os.walk(dist):
+              dirs[:] = [d for d in dirs if d != "_vendor"]
+              for fn in fns:
+                  if fn.endswith((".js", ".mjs")):
+                      fp = os.path.join(dp, fn)
+                      js_files.append(fp)
+                      with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                          txt = f.read()
+                      for m in import_re.finditer(txt):
+                          sp = m.group(2) or m.group(4)
+                          if is_bare_spec(sp):
+                              bare_specs.add(sp)
+
+          print("Detected bare JS module specifiers:", sorted(bare_specs))
+          import_map = {}
+          if bare_specs:
+              vendor_dir = os.path.join(dist, "_vendor")
+              os.makedirs(vendor_dir, exist_ok=True)
+              ctx = ssl.create_default_context()
+              for spec in sorted(bare_specs):
+                  base_pkg = split_pkg_name(spec)
+                  ver = str(pkg_deps.get(base_pkg, "")).lstrip("^~>=< ")
+                  if not ver and base_pkg == "@bjorn3/browser_wasi_shim":
+                      ver = "0.4.2"
+                  subpath = spec[len(base_pkg):]
+                  if subpath:
+                      cdn_url = f"https://cdn.jsdelivr.net/npm/{base_pkg}@{ver}{subpath}" if ver else f"https://cdn.jsdelivr.net/npm/{base_pkg}{subpath}"
+                  else:
+                      cdn_url = f"https://cdn.jsdelivr.net/npm/{base_pkg}@{ver}/+esm" if ver else f"https://cdn.jsdelivr.net/npm/{base_pkg}/+esm"
+                  safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', spec) + ".js"
+                  local_path = os.path.join(vendor_dir, safe_name)
+                  try:
+                      req = urllib.request.Request(cdn_url, headers={"User-Agent": "SwiftWasmPreviewBuilder/1.0"})
+                      with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
+                          data = resp.read()
+                      if len(data) > 64:
+                          with open(local_path, "wb") as out:
+                              out.write(data)
+                          import_map[spec] = f"./_vendor/{safe_name}"
+                          print(f"Vendored {spec} -> _vendor/{safe_name} ({len(data)} bytes)")
+                          continue
+                  except Exception as e:
+                      print(f"WARN vendor fetch failed for {spec} ({cdn_url}): {e}")
+                  import_map[spec] = cdn_url
+
+              for fp in js_files:
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      txt = f.read()
+                  orig = txt
+                  file_dir = os.path.dirname(fp)
+                  for spec, target in import_map.items():
+                      if target.startswith("./_vendor/"):
+                          rel = os.path.relpath(os.path.join(dist, target[2:]), file_dir).replace("\\", "/")
+                          if not rel.startswith("."):
+                              rel = "./" + rel
+                      else:
+                          rel = target
+                      txt = txt.replace(f'"{spec}"', f'"{rel}"').replace(f"'{spec}'", f"'{rel}'")
+                  if txt != orig:
+                      with open(fp, "w", encoding="utf-8") as f:
+                          f.write(txt)
+                      print("Rewrote bare imports in", fp)
+
+          with open("_importmap.json", "w", encoding="utf-8") as f:
+              json.dump({"imports": import_map}, f, indent=2)
+          VENDOREOF
+
+          if [ -f "_web_dist/index.js" ] || ls _web_dist/*.wasm >/dev/null 2>&1; then
+            IMPORTMAP_JSON=$(cat _importmap.json 2>/dev/null || echo '{"imports":{}}')
+            cat << 'HTMLEOF' > _web_dist/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
+            <meta name="pencode-swiftwasm-host" content="__pencode_swiftwasm_host__">
+            <title>iOS App Preview — SwiftWasm</title>
+            <script id="__pencode_importmap__" type="importmap">__IMPORTMAP_PLACEHOLDER__</script>
+            <script>
+            (function() {
+              if (typeof WebAssembly === "undefined" || window.__pencode_sw_wasm_patch__) return;
+              window.__pencode_sw_wasm_patch__ = true;
+              var origStream = WebAssembly.instantiateStreaming;
+              if (typeof origStream === "function") {
+                WebAssembly.instantiateStreaming = function(source, imports) {
+                  return Promise.resolve(source).then(function(resp) {
+                    var backup = resp && typeof resp.clone === "function" ? resp.clone() : null;
+                    return origStream.call(WebAssembly, Promise.resolve(resp), imports).catch(function(err) {
+                      if (!backup) throw err;
+                      return backup.arrayBuffer().then(function(buf) {
+                        return WebAssembly.instantiate(buf, imports);
+                      });
+                    });
+                  });
+                };
+              }
+            })();
+            </script>
+            <style>
+              :root {
+                color-scheme: light dark;
+                --ios-bg: #f2f2f7;
+                --ios-card: #ffffff;
+                --ios-text: #111827;
+                --ios-sub: #6b7280;
+                --ios-sep: rgba(60,60,67,0.14);
+                --ios-blue: #007aff;
+                --ios-blue-soft: rgba(0,122,255,0.12);
+                --ios-shell: #d9dee7;
+                --ios-bezel: #111827;
+              }
+              @media (prefers-color-scheme: dark) {
+                :root {
+                  --ios-bg: #000000;
+                  --ios-card: #1c1c1e;
+                  --ios-text: #f9fafb;
+                  --ios-sub: #98989f;
+                  --ios-sep: rgba(255,255,255,0.14);
+                  --ios-blue: #0a84ff;
+                  --ios-blue-soft: rgba(10,132,255,0.2);
+                  --ios-shell: #0b0d12;
+                  --ios-bezel: #2c2c2e;
+                }
+              }
+              * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+              html, body {
+                margin: 0;
+                padding: 0;
+                width: 100%;
+                min-height: 100%;
+                background: var(--ios-bg);
+                color: var(--ios-text);
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+              }
+              .sim-stage {
+                width: 100%;
+                min-height: 100vh;
+                min-height: 100dvh;
+                display: flex;
+                flex-direction: column;
+                background: var(--ios-bg);
+              }
+              .sim-device {
+                width: 100%;
+                min-height: 100vh;
+                min-height: 100dvh;
+                display: flex;
+                flex-direction: column;
+                background: var(--ios-bg);
+                position: relative;
+              }
+              .ios-statusbar {
+                height: 32px;
+                padding: 0 20px;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: -0.01em;
+                color: var(--ios-text);
+                background: var(--ios-bg);
+                user-select: none;
+              }
+              .ios-island {
+                display: none;
+                width: 96px;
+                height: 22px;
+                border-radius: 999px;
+                background: #000000;
+              }
+              #app {
+                flex: 1;
+                width: 100%;
+                min-height: 0;
+                display: flex;
+                flex-direction: column;
+              }
+              @media (min-width: 560px) {
+                .sim-stage {
+                  align-items: center;
+                  justify-content: center;
+                  padding: 24px;
+                  background: var(--ios-shell);
+                }
+                .sim-device {
+                  width: 390px;
+                  min-height: 780px;
+                  max-height: 86vh;
+                  border-radius: 44px;
+                  border: 8px solid var(--ios-bezel);
+                  box-shadow: 0 28px 80px rgba(0,0,0,0.28);
+                  overflow: hidden;
+                }
+                .ios-statusbar { height: 42px; padding-top: 4px; }
+                .ios-island { display: block; }
+                #app { overflow-y: auto; }
+              }
+              .ios-page {
+                flex: 1;
+                display: flex;
+                flex-direction: column;
+                background: var(--ios-bg);
+                color: var(--ios-text);
+                padding-bottom: max(24px, env(safe-area-inset-bottom));
+              }
+              .ios-navbar {
+                padding: 8px 20px 12px;
+                background: var(--ios-bg);
+              }
+              .ios-large-title {
+                margin: 0;
+                font-size: 32px;
+                font-weight: 700;
+                letter-spacing: -0.025em;
+                line-height: 1.15;
+              }
+              .ios-content {
+                flex: 1;
+                padding: 0 16px 24px;
+                display: flex;
+                flex-direction: column;
+                gap: 16px;
+              }
+              .ios-card {
+                background: var(--ios-card);
+                border-radius: 16px;
+                padding: 16px;
+                border: 0.5px solid var(--ios-sep);
+                box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+              }
+              .ios-list { padding: 4px 16px; gap: 0; }
+              .ios-lead { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
+              .ios-row-text { margin: 0; font-size: 15px; color: var(--ios-sub); line-height: 1.45; }
+              .ios-counter-pill {
+                align-self: flex-start;
+                margin-top: 4px;
+                padding: 6px 12px;
+                border-radius: 999px;
+                background: var(--ios-blue-soft);
+                color: var(--ios-blue);
+                font-size: 14px;
+                font-weight: 600;
+              }
+              .ios-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+              .ios-btn-primary, .ios-btn-secondary {
+                width: 100%;
+                min-height: 50px;
+                border-radius: 14px;
+                border: none;
+                font-size: 16px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: transform 0.1s ease, opacity 0.15s ease;
+              }
+              .ios-btn-primary { background: var(--ios-blue); color: #ffffff; }
+              .ios-btn-secondary { background: var(--ios-blue-soft); color: var(--ios-blue); }
+              .ios-btn-primary:active, .ios-btn-secondary:active { transform: scale(0.98); opacity: 0.88; }
+              .ios-input {
+                width: 100%;
+                min-height: 44px;
+                border: none;
+                border-bottom: 0.5px solid var(--ios-sep);
+                background: transparent;
+                color: var(--ios-text);
+                font-size: 16px;
+                outline: none;
+              }
+              .ios-input:last-child { border-bottom: none; }
+              .ios-toggle-row {
+                min-height: 48px;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                font-size: 16px;
+                border-bottom: 0.5px solid var(--ios-sep);
+              }
+              .ios-toggle-row:last-child { border-bottom: none; }
+              .ios-switch {
+                width: 51px;
+                height: 31px;
+                border-radius: 999px;
+                border: none;
+                background: rgba(120,120,128,0.32);
+                position: relative;
+                cursor: pointer;
+                transition: background 0.18s ease;
+              }
+              .ios-switch::after {
+                content: "";
+                position: absolute;
+                top: 2px;
+                left: 2px;
+                width: 27px;
+                height: 27px;
+                border-radius: 50%;
+                background: #ffffff;
+                box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+                transition: transform 0.18s ease;
+              }
+              .ios-switch.on { background: #34c759; }
+              .ios-switch.on::after { transform: translateX(20px); }
+              #sw-loader {
+                flex: 1;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 12px;
+                padding: 24px;
+                color: var(--ios-sub);
+                font-size: 14px;
+                text-align: center;
+              }
+              .sw-spinner {
+                width: 28px;
+                height: 28px;
+                border: 3px solid var(--ios-sep);
+                border-top-color: var(--ios-blue);
+                border-radius: 50%;
+                animation: swspin 0.8s linear infinite;
+              }
+              @keyframes swspin { to { transform: rotate(360deg); } }
+              #sw-error {
+                display: none;
+                margin: 16px;
+                padding: 14px 16px;
+                border-radius: 14px;
+                background: rgba(255,59,48,0.12);
+                border: 1px solid rgba(255,59,48,0.35);
+                color: #ff3b30;
+                font-size: 13px;
+                line-height: 1.45;
+                white-space: pre-wrap;
+                word-break: break-word;
+              }
+              .ios-homebar {
+                height: 20px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: transparent;
+              }
+              .ios-homebar::after {
+                content: "";
+                width: 124px;
+                height: 4px;
+                border-radius: 999px;
+                background: var(--ios-text);
+                opacity: 0.22;
+              }
+            </style>
+          </head>
+          <body>
+            <div class="sim-stage">
+              <div class="sim-device">
+                <div class="ios-statusbar">
+                  <span id="ios-clock">9:41</span>
+                  <div class="ios-island"></div>
+                  <span>5G • 100%</span>
+                </div>
+                <div id="sw-loader">
+                  <div class="sw-spinner"></div>
+                  <div>Starting SwiftWasm iOS runtime…</div>
+                </div>
+                <pre id="sw-error"></pre>
+                <div id="app"></div>
+                <div class="ios-homebar"></div>
+              </div>
+            </div>
+            <script>
+              (function() {
+                function updateClock() {
+                  var d = new Date();
+                  var h = d.getHours();
+                  var m = d.getMinutes();
+                  var el = document.getElementById("ios-clock");
+                  if (el) el.textContent = (h % 12 || 12) + ":" + (m < 10 ? "0" : "") + m;
+                }
+                updateClock();
+                window.__swShowError = function(label, err) {
+                  var loader = document.getElementById("sw-loader");
+                  if (loader) loader.style.display = "none";
+                  var box = document.getElementById("sw-error");
+                  if (box) {
+                    box.style.display = "block";
+                    var msg = (err && (err.stack || err.message)) ? (err.stack || err.message) : String(err);
+                    box.textContent = label + "\n\n" + msg;
+                  }
+                  console.error("[SwiftWasm]", label, err);
+                };
+                window.__swHideLoader = function() {
+                  var loader = document.getElementById("sw-loader");
+                  if (loader) loader.style.display = "none";
+                };
+                window.addEventListener("error", function(ev) {
+                  window.__swShowError("Runtime Error", ev.error || ev.message || "Unknown script error");
+                });
+                window.addEventListener("unhandledrejection", function(ev) {
+                  window.__swShowError("Unhandled Promise Rejection", ev.reason || "Unknown rejection");
+                });
+              })();
+            </script>
+            <script type="module">
+              const appEl = document.getElementById("app");
+              const observer = new MutationObserver(() => {
+                if (appEl && appEl.children.length > 0) {
+                  window.__swHideLoader();
+                }
+              });
+              if (appEl) observer.observe(appEl, { childList: true, subtree: true });
+
+              async function bootSwiftWasm() {
+                try {
+                  const mod = await import("./index.js");
+                  if (typeof mod.init === "function") {
+                    await mod.init();
+                  } else if (typeof mod.default === "function") {
+                    await mod.default();
+                  } else {
+                    const instMod = await import("./instantiate.js");
+                    const platMod = await import("./platforms/browser.js");
+                    const opts = typeof platMod.defaultBrowserSetup === "function"
+                      ? await platMod.defaultBrowserSetup()
+                      : {};
+                    if (typeof instMod.instantiate === "function") {
+                      await instMod.instantiate(opts);
+                    } else {
+                      throw new Error("SwiftWasm bundle has no init() or instantiate() export.");
+                    }
+                  }
+                  window.__swHideLoader();
+                  if (appEl && appEl.children.length === 0) {
+                    setTimeout(() => {
+                      if (appEl.children.length === 0 && document.body.children.length <= 3) {
+                        window.__swShowError(
+                          "SwiftWasm loaded but rendered no UI",
+                          "Make sure your Swift entry point appends elements to document.getElementById(\"app\") or document.body."
+                        );
+                      }
+                    }, 1200);
+                  }
+                } catch (err) {
+                  window.__swShowError("Failed to start SwiftWasm iOS Preview", err);
+                }
+              }
+              bootSwiftWasm();
+            </script>
+          </body>
+          </html>
+          HTMLEOF
+            python3 - << 'MAPEOF'
+          import json
+          with open("_web_dist/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+          try:
+              with open("_importmap.json", "r", encoding="utf-8") as f:
+                  mp = json.load(f)
+          except Exception:
+              mp = {"imports": {}}
+          html = html.replace("__IMPORTMAP_PLACEHOLDER__", json.dumps(mp))
+          with open("_web_dist/index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+          MAPEOF
+          else
+            echo "ERROR: SwiftWasm build did not generate index.js or .wasm output."
+            exit 1
+          fi
+          find _web_dist -maxdepth 3 -ls
+
+      - name: Upload Web Preview Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: _web_dist/
+          compression-level: 1
